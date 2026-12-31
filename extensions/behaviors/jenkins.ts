@@ -81,6 +81,7 @@ const credentialBase = {
 };
 
 /** A credential the controller must have. */
+// swamp-quality-ignore credentials-sensitive-field: a schema, not a value; the secret fields in it are marked
 export const CredentialSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("usernamePassword"),
@@ -258,7 +259,7 @@ const BuildArgsSchema = z.object({
     z.string(),
     z.union([z.string(), z.number(), z.boolean()]),
   ).default({}).describe(
-    "Build parameters. The record keeps their names, not their values.",
+    "Build parameters. The record keeps their names only, but swamp shows the values in the output of the run: no secrets here.",
   ),
   wait: z.boolean().default(true).describe(
     "Wait for the build to finish. False: return once it is queued.",
@@ -385,6 +386,9 @@ const BuildSchema = z.object({
   ),
   durationSeconds: z.number().nullable(),
   console: z.array(z.string()),
+  consoleTruncated: z.boolean().nullable().describe(
+    "True when earlier lines were left out; null when the output was not read",
+  ),
   recordedAt: z.string(),
 });
 
@@ -402,6 +406,8 @@ export interface HttpResponse {
   error?: string;
   /** X-Jenkins header. */
   version?: string;
+  /** The start of the body was dropped, to stay within `tailBytes`. */
+  truncated?: boolean;
 }
 
 /** Sends one request. `path` starts with / and is already percent-encoded. */
@@ -409,7 +415,20 @@ export type Transport = (
   method: "GET" | "POST" | "DELETE",
   path: string,
   body?: { type: string; content: string },
+  /** Keep about this much of the end of the answer. Default: all of it. */
+  tailBytes?: number,
 ) => Promise<HttpResponse>;
+
+/** Jenkins answered, but not with what was asked for. */
+class AnswerError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+  }
+}
+
+/** Worth asking again: no answer at all, or one that says "not now". */
+const isTransient = (e: unknown) =>
+  !(e instanceof AnswerError) || [429, 502, 503, 504].includes(e.status);
 
 const baseUrl = (url: string) => url.replace(/\/+$/, "");
 
@@ -417,7 +436,7 @@ function nodeTransport(g: GlobalArgs, signal?: AbortSignal): Transport {
   const base = baseUrl(g.url);
   const auth = "Basic " +
     Buffer.from(`${g.username}:${g.apiToken}`, "utf8").toString("base64");
-  return (method, path, body) => {
+  return (method, path, body, tailBytes = Infinity) => {
     const url = new URL(base + path);
     const secure = url.protocol === "https:";
     const host = url.hostname.replace(/^\[(.*)\]$/, "$1");
@@ -439,6 +458,9 @@ function nodeTransport(g: GlobalArgs, signal?: AbortSignal): Transport {
         path: url.pathname + url.search,
         method,
         headers,
+        // A fresh connection each time. On a reused one, Deno 2.9 answers the
+        // deadline below by sending the request again: a build started twice.
+        agent: false,
         ...(signal ? { signal } : {}),
         ...(secure
           ? {
@@ -454,7 +476,15 @@ function nodeTransport(g: GlobalArgs, signal?: AbortSignal): Transport {
           const v = res.headers[n];
           return Array.isArray(v) ? v[0] : v;
         };
-        res.on("data", (c) => chunks.push(c as Buffer));
+        let size = 0, truncated = false;
+        res.on("data", (c) => {
+          chunks.push(c as Buffer);
+          size += c.length;
+          while (chunks.length > 1 && size - chunks[0].length >= tailBytes) {
+            size -= chunks.shift()!.length;
+            truncated = true;
+          }
+        });
         res.on("error", fail);
         res.on("end", () => {
           clearTimeout(deadline);
@@ -464,6 +494,7 @@ function nodeTransport(g: GlobalArgs, signal?: AbortSignal): Transport {
             location: header("location"),
             error: header("x-error"),
             version: header("x-jenkins"),
+            truncated,
           });
         });
       });
@@ -498,16 +529,17 @@ class Api {
       ? "Jenkins is starting or not available"
       : "";
     const why = [r.error?.trim(), hint].filter(Boolean).join("; ");
-    throw new Error(
+    throw new AnswerError(
       `Jenkins ${method} ${path.split("?")[0]} -> HTTP ${r.status}${
         why ? `: ${why}` : ""
       }`,
+      r.status,
     );
   }
 
   /** GET; null on 404. */
-  async raw(path: string): Promise<HttpResponse | null> {
-    const r = await this.t("GET", path);
+  async raw(path: string, tailBytes?: number): Promise<HttpResponse | null> {
+    const r = await this.t("GET", path, undefined, tailBytes);
     if (r.status === 404) return null;
     if (r.status !== 200) this.fail("GET", path, r);
     return r;
@@ -519,7 +551,10 @@ class Api {
     try {
       return JSON.parse(r.body) as T;
     } catch {
-      throw new Error(`Jenkins GET ${path.split("?")[0]}: answer is not JSON`);
+      throw new AnswerError(
+        `Jenkins GET ${path.split("?")[0]}: answer is not JSON`,
+        r.status,
+      );
     }
   }
 
@@ -1109,7 +1144,9 @@ async function makePlan(
       run: async () => {
         await api.del(`${itemUrl(p)}/`);
         for (const k of [state.jobs, state.secrets]) {
-          for (const id of Object.keys(k)) if (isUnder(id, p)) delete k[id];
+          for (const id of Object.keys(k)) {
+            if (id.startsWith(p + "/")) delete k[id];
+          }
         }
       },
     });
@@ -1174,6 +1211,28 @@ const num = (v: unknown): number | null =>
   typeof v === "number" && Number.isFinite(v) ? v : null;
 const str = (v: unknown): string | null =>
   typeof v === "string" && v !== "" ? v : null;
+/** End of the console output to hold in memory; it can be gigabytes. */
+const CONSOLE_BYTES = 4 * 1024 * 1024;
+/** Failed looks at a build in a row before giving up on it. */
+const MAX_MISSES = 5;
+
+/**
+ * Name of the record of a job's builds: `team/app` is `build-team--app`. A path
+ * that could be mistaken for another one, or that has characters that are
+ * awkward in a file name, gets a hash.
+ */
+export function buildRecordName(job: string): string {
+  const plain = job.split("/").every((s) =>
+    /^[A-Za-z0-9_.]+(-[A-Za-z0-9_.]+)*$/.test(s)
+  );
+  const name = `build-${job.replaceAll("/", "--")}`;
+  return plain
+    ? name
+    : `${name.replace(/[^A-Za-z0-9_.-]/g, "_")}-${
+      createHash("sha256").update(job).digest("hex").slice(0, 8)
+    }`;
+}
+
 const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 function apiFor(args: { _transport?: Transport }, ctx: Ctx): Api {
@@ -1188,6 +1247,7 @@ function apiFor(args: { _transport?: Transport }, ctx: Ctx): Api {
       "skipTlsVerify is on: the certificate is not checked; prefer caCert",
     );
   }
+  ctx.logger?.info("Asking {url}", { url: baseUrl(g.url) });
   return new Api(args._transport ?? nodeTransport(g, ctx.signal));
 }
 
@@ -1315,7 +1375,7 @@ export const behavior = {
           };
         } catch (e) {
           // Reading plugins takes more rights than the rest.
-          if (!message(e).includes("HTTP 403")) throw e;
+          if (!(e instanceof AnswerError && e.status === 403)) throw e;
         }
         const data = {
           url: baseUrl(ctx.globalArgs.url),
@@ -1534,6 +1594,7 @@ export const behavior = {
           result: null,
           durationSeconds: null,
           console: [],
+          consoleTruncated: null,
           recordedAt: "",
         };
         ctx.logger?.info("{job} queued as item {id}", { job: args.job, id });
@@ -1541,7 +1602,7 @@ export const behavior = {
           data.recordedAt = new Date().toISOString();
           return ctx.writeResource(
             "build",
-            `build-${args.job.replaceAll("/", "--")}`,
+            buildRecordName(args.job),
             { ...data },
           );
         };
@@ -1556,9 +1617,29 @@ export const behavior = {
           }
           await sleep(args.pollSeconds * 1000, ctx.signal);
         };
+        // The build does not stop for a network hiccup or a restart of a proxy.
+        let misses = 0;
+        const look = async (path: string): Promise<Json | null> => {
+          for (;;) {
+            try {
+              const r = await api.json(path);
+              misses = 0;
+              return r;
+            } catch (e) {
+              if (
+                ctx.signal?.aborted || !isTransient(e) ||
+                ++misses >= MAX_MISSES
+              ) throw e;
+              ctx.logger?.warning("{error}; trying again", {
+                error: message(e),
+              });
+              await pause();
+            }
+          }
+        };
         try {
           while (data.number === null) {
-            const q = await api.json(
+            const q = await look(
               `/queue/item/${id}/api/json?tree=cancelled,why,executable[number]`,
             );
             if (!q) throw new Error("its queue item is gone");
@@ -1580,7 +1661,7 @@ export const behavior = {
               number: data.number,
             });
             for (;;) {
-              const r = await api.json(
+              const r = await look(
                 `${b}/api/json?tree=building,result,duration`,
               );
               if (!r) throw new Error(`build #${data.number} was deleted`);
@@ -1593,9 +1674,21 @@ export const behavior = {
               await pause();
             }
             if (args.consoleLines > 0) {
-              const c = await api.raw(`${b}/consoleText`);
-              data.console = (c?.body ?? "").replace(/\n+$/, "").split(/\r?\n/)
-                .slice(-args.consoleLines);
+              try {
+                const c = await api.raw(`${b}/consoleText`, CONSOLE_BYTES);
+                const lines = (c?.body ?? "").replace(/\n+$/, "")
+                  .split(/\r?\n/);
+                // The first line is most likely cut in half.
+                if (c?.truncated) lines.shift();
+                data.console = lines.slice(-args.consoleLines);
+                data.consoleTruncated = c?.truncated === true ||
+                  lines.length > args.consoleLines;
+              } catch (e) {
+                // The build is over: its result counts, not its output.
+                ctx.logger?.warning("console output not recorded: {error}", {
+                  error: message(e),
+                });
+              }
             }
           }
         } catch (e) {

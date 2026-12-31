@@ -13,6 +13,7 @@ import {
 import { createModelTestContext } from "jsr:@swamp-club/swamp-testing@0.20261211.92";
 import {
   behavior,
+  buildRecordName,
   hashSecret,
   isItemPath,
   itemUrl,
@@ -425,8 +426,133 @@ Deno.test("build waits for the queue and the build", async () => {
   const b = await run("build", { ...B, consoleLines: 2 });
   assertEquals([b.number, b.status, b.result], [3, "finished", "SUCCESS"]);
   assertEquals([b.durationSeconds, b.console], [1.5, ["b", "c"]]);
+  assertEquals(b.consoleTruncated, true);
   assertEquals(b.buildUrl, "https://ci.example.com/job/j/3/");
   assertEquals(fake.writes.length, 1);
+});
+
+Deno.test("a finished build counts, also when its output cannot be read", async () => {
+  const { run, fake } = buildSetup();
+  fake.answers[3][1] = { status: 500 };
+  const b = await run("build", B);
+  assertEquals([b.result, b.console, b.consoleTruncated], [
+    "SUCCESS",
+    [],
+    null,
+  ]);
+});
+
+Deno.test("build outlasts short trouble, not lasting or real refusals", async () => {
+  const down = { status: 503 };
+  const done = json({ building: false, result: "SUCCESS", duration: 1 });
+  const s = buildSetup();
+  s.fake.answers[2][1] = [down, down, down, down, done];
+  assertEquals((await s.run("build", B)).result, "SUCCESS");
+
+  for (const [answers, why] of [[[down], "503"], [[{ status: 401 }], "401"]]) {
+    const { run, fake, store } = buildSetup();
+    fake.answers[2][1] = answers;
+    await assertRejects(() => run("build", B), Error, why as string);
+    assertEquals([store["build-j"].status, store["build-j"].number], [
+      "running",
+      3,
+    ]);
+    assertEquals(fake.writes.length, 1);
+  }
+});
+
+Deno.test("no two jobs share a build record", () => {
+  assertEquals(buildRecordName("team/my-app"), "build-team--my-app");
+  const paths = ["a/b", "a--b", "a-/b", "a/-b", "a b", "a_b", "ü", "ö"];
+  const names = paths.map(buildRecordName);
+  assertEquals(new Set(names).size, paths.length);
+  for (const n of names) assert(/^[A-Za-z0-9_.-]+$/.test(n), n);
+});
+
+Deno.test("deleting a folder keeps the state of a credential of its name", async () => {
+  const { run } = setup({
+    folders: [{ path: "t" }],
+    credentials: [secret(), secret({ folder: "t", id: "in" })],
+  });
+  await run("apply");
+  const after = { folders: [], absentFolders: ["t"], credentials: [secret()] };
+  await run("apply", {}, after);
+  assertEquals((await run("plan", {}, after)).inSync, true);
+});
+
+Deno.test("over HTTP: signs in, keeps the end of a long output, times out", async () => {
+  const line = "x".repeat(99) + "\n";
+  const stop = new AbortController();
+  const posts: string[] = [];
+  const server = Deno.serve(
+    {
+      port: 0,
+      hostname: "127.0.0.1",
+      signal: stop.signal,
+      onListen: () => {},
+    },
+    async (req) => {
+      const { pathname: p } = new URL(req.url);
+      if (req.headers.get("authorization") !== `Basic ${btoa("u:tok-en")}`) {
+        return new Response("", { status: 401 });
+      }
+      if (req.method === "POST") posts.push(p);
+      if (p === "/job/slow/build") {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (p.endsWith("/build")) {
+        return new Response("", {
+          status: 201,
+          headers: { location: QUEUED.location },
+        });
+      }
+      if (p.startsWith("/queue/")) {
+        return Response.json({ executable: { number: 3 } });
+      }
+      if (p.endsWith("/consoleText")) {
+        return new Response("first\n" + line.repeat(60_000) + "last\n");
+      }
+      if (p === "/job/j/3/api/json") {
+        return Response.json({
+          building: false,
+          result: "SUCCESS",
+          duration: 1,
+        });
+      }
+      return Response.json({ buildable: true, property: [] });
+    },
+  );
+  try {
+    const m = (behavior.methods as Any).build;
+    const run = async (args: Any, apiToken = "tok-en") => {
+      const t = createModelTestContext({
+        globalArgs: behavior.globalArguments.parse({
+          url: `http://127.0.0.1:${server.addr.port}`,
+          username: "u",
+          apiToken,
+          timeoutSeconds: 1,
+        }),
+      });
+      await m.execute(m.arguments.parse({ ...B, ...args }), t.context);
+      return t.getWrittenResources()[0].data as Any;
+    };
+    const b = await run({ consoleLines: 2000 });
+    assertEquals([b.console.length, b.console.at(-1)], [2000, "last"]);
+    assertEquals([b.console[0].length, b.consoleTruncated], [99, true]);
+    await assertRejects(() => run({}, "wrong"), Error, "401");
+    await assertRejects(
+      () => run({ job: "slow" }),
+      Error,
+      "timed out after 1 s",
+    );
+    // Sent once: a second one would start a second build.
+    await new Promise((r) => setTimeout(r, 700));
+    assertEquals(posts, ["/job/j/build", "/job/slow/build"]);
+  } finally {
+    // Not shutdown(): that waits for idle keep-alive connections.
+    stop.abort();
+    await server.finished;
+  }
 });
 
 Deno.test("build without waiting", async () => {

@@ -26,7 +26,7 @@ const ENTITIES: Record<string, string> = {
 function decode(s: string): string {
   return s.replace(/&([^;&\s]*);?/g, (m, e: string) => {
     if (m.endsWith(";")) {
-      if (e in ENTITIES) return ENTITIES[e];
+      if (Object.hasOwn(ENTITIES, e)) return ENTITIES[e];
       const code = /^#x[0-9a-fA-F]+$/.test(e)
         ? parseInt(e.slice(2), 16)
         : /^#[0-9]+$/.test(e)

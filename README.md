@@ -69,6 +69,13 @@ Results are data, for a workflow or a query:
 swamp data query 'behavior("ci") && name == "build-team--app"' --select content
 ```
 
+A job path with other characters than letters, digits, `_`, `.` and single `-`
+gets a short hash at the end of its record name, so that no two jobs share one.
+
+`build` keeps waiting through up to four failed requests in a row. Do not pass
+secrets as build parameters: swamp shows them in the output of the run. Make
+them credentials.
+
 ## Jobs
 
 A job has exactly one of these:

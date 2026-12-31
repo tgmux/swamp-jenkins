@@ -19,6 +19,7 @@ Deno.test("refuses malformed documents and DTDs", () => {
       "x<a/>",
       "<a x=1/>",
       "<a>&nope;</a>",
+      "<a>&constructor;</a>",
       "<a>& b</a>",
       `<!DOCTYPE a [<!ENTITY x "y">]><a>&x;</a>`,
       "<a",
