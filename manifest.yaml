@@ -1,0 +1,22 @@
+manifestVersion: 1
+name: "@dodgy-cloud/jenkins"
+version: "2026.12.31.1"
+license: MIT
+description: >-
+  Manages what is inside a Jenkins controller through its HTTP API. Declare
+  folders, credentials and pipeline jobs in the definition; plan shows the
+  differences without changing anything, and apply makes the controller match,
+  idempotently. Secrets come from a vault and are only kept as salted hashes.
+  build starts a job, waits for it and records its result and console output.
+  overview records the version, nodes, queue, jobs and plugin updates.
+repository: https://github.com/tgmux/swamp-jenkins
+behaviors:
+  - jenkins.ts
+additionalFiles:
+  - README.md
+  - LICENSE
+labels:
+  - jenkins
+  - ci
+  - builds
+  - configuration
