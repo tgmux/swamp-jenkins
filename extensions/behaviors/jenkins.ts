@@ -327,11 +327,16 @@ const StateSchema = z.object({
       stored: z.string().describe("SHA-256 of what Jenkins made of it"),
     }),
   ),
-  secrets: z.record(z.string(), z.string()).describe(
-    "Salted scrypt hash of each secret, as salt:hash",
+  // One JSON string, not a record: swamp gives a sensitive field back as text,
+  // and one vault key leaves nothing behind when a credential goes away.
+  secrets: z.string().meta({ sensitive: true }).describe(
+    "Salted scrypt hash of each secret, as JSON: ID to salt:hash",
   ),
 });
-type State = z.infer<typeof StateSchema>;
+type State = Omit<z.infer<typeof StateSchema>, "secrets"> & {
+  secrets: Record<string, string>;
+};
+const HashesSchema = z.record(z.string(), z.string());
 
 const OverviewSchema = z.object({
   url: z.string(),
@@ -1188,12 +1193,32 @@ function apiFor(args: { _transport?: Transport }, ctx: Ctx): Api {
 
 async function loadState(ctx: Ctx): Promise<State> {
   const url = baseUrl(ctx.globalArgs.url);
-  const s = await ctx.readResource?.("state") as State | null | undefined;
+  const none = { url, jobs: {}, secrets: {} };
+  let s: z.infer<typeof StateSchema> | null | undefined;
+  try {
+    s = await ctx.readResource?.("state") as typeof s;
+  } catch (e) {
+    // The hashes are gone from the vault: set the secrets again. A vault that
+    // cannot be read is another matter, and stops the run.
+    if ((e as { code?: unknown })?.code !== "secret_not_found") throw e;
+    ctx.logger?.warning(
+      "The recorded state is gone from the vault; every secret is set again",
+    );
+    return none;
+  }
   // What was recorded about another controller says nothing about this one.
-  return s && s.url === url
-    ? { url, jobs: { ...s.jobs }, secrets: { ...s.secrets } }
-    : { url, jobs: {}, secrets: {} };
+  if (!s || s.url !== url) return none;
+  return {
+    url,
+    jobs: { ...s.jobs },
+    secrets: HashesSchema.parse(JSON.parse(s.secrets)),
+  };
 }
+
+const storedState = (s: State): z.infer<typeof StateSchema> => ({
+  ...s,
+  secrets: JSON.stringify(s.secrets),
+});
 
 const strip = ({ action, kind, id, detail }: Change): Change => ({
   action,
@@ -1430,7 +1455,13 @@ export const behavior = {
         const handles = [];
         // Also after a failure: the changes before it are real.
         if (JSON.stringify(state) !== before) {
-          handles.push(await ctx.writeResource("state", "state", state));
+          handles.push(
+            await ctx.writeResource(
+              "state",
+              "state",
+              storedState(state),
+            ),
+          );
         }
         handles.push(
           await record(

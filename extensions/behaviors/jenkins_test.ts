@@ -282,8 +282,50 @@ Deno.test("a failed write stops, and what came before it is kept", async () => {
   assertEquals(e.message.includes("hunter2"), false);
   assertEquals(store.apply.status, "failed");
   assertEquals(store.apply.applied.map((c: Any) => c.id), ["t"]);
-  assert(store.state.secrets.t);
+  assert(JSON.parse(store.state.secrets).t);
   assertEquals(fake.writes.length, 2);
+});
+
+Deno.test("secret hashes are one sensitive string", async () => {
+  // Swamp gives a sensitive field back as a string, so it must be one here.
+  const shape = behavior.resources.state.schema.shape;
+  assertEquals(shape.secrets.meta()?.sensitive, true);
+  const { store, run } = setup({ credentials: [secret()] });
+  await run("apply");
+  assertEquals(typeof store.state.secrets, "string");
+  assertEquals((await run("plan")).inSync, true);
+  await run("apply", {}, { credentials: [], absentCredentials: [{ id: "t" }] });
+  assertEquals(store.state.secrets, "{}");
+});
+
+Deno.test("hashes gone from the vault are made again; a broken vault stops", async () => {
+  const run = (code: string) => {
+    const fake = new FakeJenkins();
+    const t = createModelTestContext({
+      globalArgs: behavior.globalArguments.parse({
+        url: "https://ci.example.com",
+        username: "u",
+        apiToken: "tok-en",
+        credentials: [secret()],
+      }),
+    });
+    const m = (behavior.methods as Any).apply;
+    const readResource = () =>
+      Promise.reject(Object.assign(new Error("vault"), { code }));
+    return {
+      fake,
+      done: m.execute(
+        { ...m.arguments.parse({}), _transport: fake.transport },
+        { ...t.context, readResource },
+      ) as Promise<unknown>,
+    };
+  };
+  const gone = run("secret_not_found");
+  await gone.done;
+  assertEquals(gone.fake.writes.length, 1);
+  const broken = run("denied");
+  await assertRejects(() => broken.done, Error, "vault");
+  assertEquals(broken.fake.writes, []);
 });
 
 Deno.test("nothing unlisted is deleted, and it is reported", async () => {

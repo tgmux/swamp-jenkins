@@ -240,7 +240,7 @@ Deno.test({
         1,
       );
       assertEquals(store.state.jobs, {});
-      assertEquals(store.state.secrets, {});
+      assertEquals(store.state.secrets, "{}");
       assertEquals((await run("plan", { absentFolders: [F] })).inSync, true);
     });
   },

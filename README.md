@@ -10,12 +10,12 @@ configuration management and the Configuration as Code plugin for that.
 
 ## Methods
 
-| Method     | Changes Jenkins | Writes                                                 |
-| ---------- | --------------- | ------------------------------------------------------ |
+| Method     | Changes Jenkins | Writes                                                  |
+| ---------- | --------------- | ------------------------------------------------------- |
 | `overview` | no              | `overview`: version, nodes, queue, jobs, plugin updates |
-| `plan`     | no              | `plan`                                                 |
-| `apply`    | yes             | `apply` and `state`                                    |
-| `build`    | starts a build  | `build-<job>`, with `--` for each `/` in the path      |
+| `plan`     | no              | `plan`                                                  |
+| `apply`    | yes             | `apply` and `state`                                     |
+| `build`    | starts a build  | `build-<job>`, with `--` for each `/` in the path       |
 
 ## Usage
 
@@ -93,8 +93,9 @@ Kinds: `usernamePassword`, `secretText` and `sshKey`. They go into the global
 store, or into the store of `folder`, where only the jobs in it can use them.
 
 Jenkins never gives a stored secret back, so it cannot be compared. `apply`
-keeps a salted scrypt hash of each secret it set, in the `state` record, and
-sets a secret again when the declared one no longer matches. This means:
+keeps a salted scrypt hash of each secret it set, and sets a secret again when
+the declared one no longer matches. The hashes are kept in the repository's
+default vault, so `apply` needs one, even without credentials. This means:
 
 - A credential that was there before is set once by the first `apply`.
 - A secret changed in the Jenkins UI is not noticed. Run `apply` with
@@ -102,8 +103,8 @@ sets a secret again when the declared one no longer matches. This means:
 
 ## What is never touched
 
-- Nothing is deleted unless `absentJobs`, `absentCredentials` or
-  `absentFolders` lists it. Deleting a folder deletes everything in it.
+- Nothing is deleted unless `absentJobs`, `absentCredentials` or `absentFolders`
+  lists it. Deleting a folder deletes everything in it.
 - `plan` and `apply` list what is not declared under `unmanaged`: jobs and
   folders everywhere, credentials in the global store and declared folders.
 - An update of a folder edits its current configuration, so its credentials,
